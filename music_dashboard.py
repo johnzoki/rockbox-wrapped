@@ -91,9 +91,9 @@ def minutes(ms):
     return f"{round(ms / 60000):,}"
 
 
-def row(rank, name, sub, big, small):
+def row(rank, name, sub, big, small, frac):
     e = html.escape
-    return (f'<li class="row"><span class="rank">{rank}</span>'
+    return (f'<li class="row" style="--w:{max(frac, 0.02) * 100:.1f}%"><span class="rank">{rank}</span>'
             f'<div class="name"><b title="{e(name)}">{e(name)}</b><span>{e(sub)}</span></div>'
             f'<div class="val"><b>{big}</b><span>{small}</span></div></li>')
 
@@ -115,11 +115,18 @@ def section(sid, cls, title, tagline, rows):
 
 
 def build(r):
-    artists = [row(i, n, f"{v[1]:,} songs", minutes(v[0]), "minutes") for i, (n, v) in enumerate(r["artists"], 1)]
-    albums = [row(i, k[1], k[0], minutes(v[0]), "minutes") for i, (k, v) in enumerate(r["albums"], 1)]
-    songs = [row(i, t, f"{a} · {al}", f"{p:,}", "play" if p == 1 else "plays")
+    def rel(values):
+        top = max(values, default=1) or 1
+        return [v / top for v in values]
+
+    fa = rel([v[0] for _, v in r["artists"]])
+    fb = rel([v[0] for _, v in r["albums"]])
+    fs = rel([x[0] for x in r["songs"]])
+    artists = [row(i, n, f"{v[1]:,} songs", minutes(v[0]), "minutes", fa[i - 1]) for i, (n, v) in enumerate(r["artists"], 1)]
+    albums = [row(i, k[1], k[0], minutes(v[0]), "minutes", fb[i - 1]) for i, (k, v) in enumerate(r["albums"], 1)]
+    songs = [row(i, t, f"{a} · {al}", f"{p:,}", "play" if p == 1 else "plays", fs[i - 1])
              for i, (p, ms, t, a, al) in enumerate(r["songs"], 1)]
-    top_rated = [row(i, k[1], k[0], f"{v[2] / v[3]:.2f}", f"avg of {v[3]} rated songs")
+    top_rated = [row(i, k[1], k[0], f"{v[2] / v[3]:.2f}", f"avg of {v[3]} rated songs", v[2] / v[3] / 10)
                  for i, (k, v) in enumerate(r["top_rated"], 1)]
     top_page = "".join([
         section("artists", "violet", "Top artists", "Most minutes listened to", artists),
@@ -173,18 +180,20 @@ nav a:focus-visible,.toggle:focus-visible{outline:3px solid #fff;outline-offset:
 .grid{display:grid;gap:clamp(14px,2vw,24px);grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr));align-items:start}
 .card{border-radius:28px;padding:clamp(20px,3vw,34px)}
 .card.wide{grid-column:1/-1}
-.violet{background:var(--violet);--num:var(--lime);--fg:#fff;--soft:#d8cdfb;--bbg:var(--lime);--bfg:#1a0b4a}
-.orange{background:var(--orange);--num:#2a0d3d;--fg:#26090a;--soft:#4a1710;--bbg:#26090a;--bfg:#ffd2c4}
-.lime{background:var(--lime);--num:var(--violet);--fg:#14240a;--soft:#3b5a16;--bbg:#14240a;--bfg:var(--lime)}
-.pink{background:var(--pink);--num:#fff;--fg:#2b0a3d;--soft:#6a2b73;--bbg:#2b0a3d;--bfg:var(--pink)}
+.violet{background:var(--violet);--num:var(--lime);--fg:#fff;--soft:#d8cdfb;--bbg:var(--lime);--bfg:#1a0b4a;--ovl:#ff9ad1;--ovo:.5}
+.orange{background:var(--orange);--num:#2a0d3d;--fg:#26090a;--soft:#4a1710;--bbg:#26090a;--bfg:#ffd2c4;--ovl:#ffd23a;--ovo:.6}
+.lime{background:var(--lime);--num:var(--violet);--fg:#14240a;--soft:#3b5a16;--bbg:#14240a;--bfg:var(--lime);--ovl:#fff;--ovo:.6}
+.pink{background:var(--pink);--num:#9b1d6e;--fg:#2b0a3d;--soft:#6a2b73;--bbg:#2b0a3d;--bfg:var(--pink);--ovl:#fff;--ovo:.55}
 .dark{background:#1b1033;--num:var(--lime);--fg:#fff;--soft:var(--muted);--bbg:var(--lime);--bfg:#14240a}
 .card{color:var(--fg)}
 h2{margin:0;font-size:clamp(28px,4vw,44px);line-height:1;font-weight:900;letter-spacing:-.03em}
 .tag{margin:6px 0 18px;color:var(--soft);font-weight:600}
 ol{list-style:none;margin:0;padding:0}
-.row{display:grid;grid-template-columns:minmax(44px,76px) 1fr auto;gap:8px 14px;align-items:center;padding:10px 0;
-  border-top:2px solid color-mix(in srgb,var(--fg) 14%,transparent)}
-.row:first-child{border-top:0;padding-bottom:16px}
+.row{position:relative;isolation:isolate;display:grid;grid-template-columns:minmax(44px,76px) 1fr auto;gap:8px 14px;
+  align-items:center;padding:10px 14px;margin-bottom:6px;border-radius:16px}
+.row::before{content:"";position:absolute;inset:0 auto 0 0;width:var(--w);border-radius:inherit;z-index:-1;
+  background:var(--ovl);opacity:var(--ovo,.5)}
+.row:first-child{padding-top:14px;padding-bottom:14px}
 .rank{font-size:clamp(34px,5vw,52px);font-weight:900;letter-spacing:-.05em;color:var(--num);line-height:1}
 .row:first-child .rank{font-size:clamp(64px,9vw,104px)}
 .name{min-width:0}

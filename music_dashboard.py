@@ -4,274 +4,239 @@ Music dashboard for a Rockbox "database changelog" export.
 
 Usage:
     python3 music_dashboard.py database_changelog.txt
-    python3 music_dashboard.py database_changelog.txt --year 2025 -o stats.html
-    python3 music_dashboard.py database_changelog.txt --no-open
+    python3 music_dashboard.py database_changelog.txt -o stats.html --no-open
 
-It parses the changelog (standard library only), writes ONE self-contained
-HTML file and opens it in your browser. No internet connection needed.
+The changelog is streamed line by line (never loaded as a whole) and reduced
+to a few small tables. The result is ONE self-contained HTML file with two pages:
 
-Notes on the data:
-  * "Time listened" = Rockbox `playtime` (falls back to playcount * length).
-  * "Added in <year>" = year of the file's modification time (`mtime`),
-    because the changelog has no real "date added" field. If you re-copied
-    your library, many songs will share the same year.
-  * Albums are ranked by the summed playcount of their songs.
+  Top lists  - artists (minutes listened), albums (minutes listened),
+               songs (plays), top rated albums (average rating).
+               Top 5 each, "Show more" reveals the top 50.
+  Ratings    - bar chart for ratings 2-10, rated and unrated song counts.
+
+Definitions
+  rated song      rating >= 2          unrated song   rating == 0
+  (rating 1 = interlude: counted as neither)
+  top rated album sum of ratings of its rated songs / number of rated songs,
+                  only albums with at least 3 rated songs
+  minutes         Rockbox `playtime` (falls back to playcount * length)
 """
 import argparse
-import datetime as dt
-import json
+import html
 import re
 import sys
 import webbrowser
+from collections import defaultdict
 from pathlib import Path
 
 FIELD = re.compile(r'(\w+)="(.*?)" (?=\w+=")')
+SUFFIX = re.compile(r"\s*\((ipod|rip)\)\s*$", re.I)
+NO_ARTIST = {"", "various artists", "<untagged>"}
+TOP_N, SHOW_N, MIN_RATED = 5, 50, 3
 
 
-def num(value, default=0):
+def num(v):
     try:
-        return int(value)
+        return int(v)
     except (TypeError, ValueError):
-        return default
+        return 0
 
 
-def parse(path):
-    tracks = []
+def analyse(path):
+    songs = []                      # (plays, playtime_ms, title, artist, album)
+    artists = defaultdict(lambda: [0, 0])          # name -> [ms, songs]
+    albums = defaultdict(lambda: [0, 0, 0, 0])     # key -> [ms, songs, rating_sum, rated_songs]
+    ratings = defaultdict(int)
+    total = rated = unrated = total_ms = 0
     with open(path, encoding="utf-8", errors="replace") as fh:
         for line in fh:
             if not line.startswith("artist="):
                 continue
             d = dict(FIELD.findall(line.rstrip("\n") + ' x="" '))
-            plays, length = num(d.get("playcount")), num(d.get("length"))
-            played = num(d.get("playtime")) or plays * length
-            mtime = num(d.get("mtime"))
-            tracks.append({
-                "t": d.get("title", ""),
-                "a": d.get("canonicalartist") or d.get("artist", ""),
-                "al": d.get("album", ""),
-                "aa": d.get("albumartist") or d.get("artist", ""),
-                "p": plays,
-                "r": num(d.get("rating")),
-                "pt": played,
-                "y": dt.datetime.fromtimestamp(mtime).year if mtime > 0 else 0,
-            })
-    return tracks
+            plays, rating = num(d.get("playcount")), num(d.get("rating"))
+            ms = num(d.get("playtime")) or plays * num(d.get("length"))
+            album_artist = d.get("albumartist", "")
+            artist = album_artist if album_artist.lower() not in NO_ARTIST else d.get("artist", "")
+            album = SUFFIX.sub("", d.get("album", "")) or "(no album)"
+            total += 1
+            total_ms += ms
+            if rating >= 2:
+                rated += 1
+                ratings[rating] += 1
+            elif rating == 0:
+                unrated += 1
+            a = artists[artist]
+            a[0] += ms; a[1] += 1
+            b = albums[(artist, album)]
+            b[0] += ms; b[1] += 1
+            if rating >= 2:
+                b[2] += rating; b[3] += 1
+            if plays > 0:
+                songs.append((plays, ms, d.get("title", ""), d.get("artist", ""), album))
+                if len(songs) > 20000:      # keep memory bounded on huge libraries
+                    songs.sort(reverse=True); del songs[SHOW_N:]
+    songs.sort(reverse=True)
+    return {
+        "total": total, "ms": total_ms, "rated": rated, "unrated": unrated, "ratings": ratings,
+        "artists": sorted(((n, v) for n, v in artists.items() if v[0] > 0), key=lambda x: -x[1][0])[:SHOW_N],
+        "albums": sorted(((k, v) for k, v in albums.items() if v[0] > 0), key=lambda x: -x[1][0])[:SHOW_N],
+        "songs": songs[:SHOW_N],
+        "top_rated": sorted(
+            ((k, v) for k, v in albums.items() if v[3] >= MIN_RATED),
+            key=lambda x: (-x[1][2] / x[1][3], -x[1][3], x[0][1].lower()))[:SHOW_N],
+    }
 
 
-HTML = r"""<!doctype html>
+def minutes(ms):
+    return f"{round(ms / 60000):,}"
+
+
+def row(rank, name, sub, big, small):
+    e = html.escape
+    return (f'<li class="row"><span class="rank">{rank}</span>'
+            f'<div class="name"><b title="{e(name)}">{e(name)}</b><span>{e(sub)}</span></div>'
+            f'<div class="val"><b>{big}</b><span>{small}</span></div></li>')
+
+
+def section(sid, cls, title, tagline, rows):
+    if not rows:
+        body = '<p class="empty">Nothing to show yet.</p>'
+        button = ""
+    else:
+        items = "".join(r.replace('class="row"', 'class="row more"') if i >= TOP_N else r
+                        for i, r in enumerate(rows))
+        body = f'<ol id="{sid}-list" class="collapsed">{items}</ol>'
+        button = (f'<button class="toggle" aria-expanded="false" aria-controls="{sid}-list" '
+                  f'data-more="Show top {len(rows)}" data-less="Show less">Show top {len(rows)}</button>'
+                  if len(rows) > TOP_N else "")
+    return (f'<section class="card {cls}" aria-labelledby="{sid}-h">'
+            f'<h2 id="{sid}-h">{html.escape(title)}</h2><p class="tag">{html.escape(tagline)}</p>'
+            f'{body}{button}</section>')
+
+
+def build(r):
+    artists = [row(i, n, f"{v[1]:,} songs", minutes(v[0]), "minutes") for i, (n, v) in enumerate(r["artists"], 1)]
+    albums = [row(i, k[1], k[0], minutes(v[0]), "minutes") for i, (k, v) in enumerate(r["albums"], 1)]
+    songs = [row(i, t, f"{a} · {al}", f"{p:,}", "play" if p == 1 else "plays")
+             for i, (p, ms, t, a, al) in enumerate(r["songs"], 1)]
+    top_rated = [row(i, k[1], k[0], f"{v[2] / v[3]:.2f}", f"avg of {v[3]} rated songs")
+                 for i, (k, v) in enumerate(r["top_rated"], 1)]
+    top_page = "".join([
+        section("artists", "violet", "Top artists", "Most minutes listened to", artists),
+        section("albums", "orange", "Top albums", "Most minutes listened to", albums),
+        section("songs", "lime", "Top songs", "Most plays", songs),
+        section("rated", "pink", "Top rated albums",
+                f"Average rating, at least {MIN_RATED} rated songs", top_rated),
+    ])
+
+    counts = [r["ratings"].get(i, 0) for i in range(2, 11)]
+    peak = max(counts + [1])
+    bars = "".join(
+        f'<div class="col"><div class="area"><div class="bar" style="height:{c / peak * 100:.1f}%">'
+        f'<span class="n">{c:,}</span></div></div><span class="lbl">{i}</span></div>'
+        for i, c in zip(range(2, 11), counts))
+    known = r["rated"] + r["unrated"]
+    pct = r["rated"] / known * 100 if known else 0
+    ratings_page = (
+        '<section class="card dark wide"><h2>Ratings</h2><p class="tag">Songs per rating, 2 to 10</p>'
+        f'<div class="chart" role="img" aria-label="Bar chart of songs per rating">{bars}</div></section>'
+        '<section class="card dark"><h2>Rated songs</h2><p class="tag">Rating of 2 or higher</p>'
+        f'<p class="huge">{r["rated"]:,}</p><div class="split"><i style="width:{pct:.1f}%"></i></div>'
+        f'<p class="tag">{pct:.1f}% of rated and unrated songs</p></section>'
+        '<section class="card dark"><h2>Unrated songs</h2><p class="tag">Rating of 0</p>'
+        f'<p class="huge">{r["unrated"]:,}</p></section>')
+
+    return (TEMPLATE.replace("__TOP__", top_page).replace("__RATINGS__", ratings_page)
+            .replace("__SUB__", f'{r["total"]:,} songs · {minutes(r["ms"])} minutes listened'))
+
+
+TEMPLATE = r"""<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Music dashboard</title>
+<title>My music, wrapped</title>
 <style>
-:root{
-  --bg:#f4f5f3; --surface:#ffffff; --line:#dfe3e0; --text:#1c2226; --muted:#68737b;
-  --accent:#1d8a7a; --accent-soft:#d7eeea; --new:#b8731c; --new-soft:#f6e6cf;
-  color-scheme: light;
-}
-@media (prefers-color-scheme: dark){
-  :root{
-    --bg:#0f1317; --surface:#171d23; --line:#262f38; --text:#e6e9ec; --muted:#8c98a3;
-    --accent:#6fd0be; --accent-soft:#1d3a38; --new:#f0b46a; --new-soft:#3b2e1b;
-    color-scheme: dark;
-  }
-}
+:root{--bg:#0c0618;--ink:#fff;--muted:#b9aedb;
+  --violet:#5b2bd6;--orange:#ff5a36;--lime:#c6ff3a;--pink:#ff9ad1}
 *{box-sizing:border-box}
-html{background:var(--bg)}
-body{margin:0;padding:0 clamp(16px,4vw,48px) 64px;color:var(--text);
-  font:15px/1.45 "Avenir Next","Segoe UI",system-ui,-apple-system,sans-serif;
-  font-variant-numeric:tabular-nums;max-width:1200px;margin-inline:auto}
-header{display:flex;flex-wrap:wrap;gap:16px 32px;align-items:flex-end;justify-content:space-between;
-  padding:36px 0 20px}
-h1{margin:0;font-size:clamp(26px,4vw,38px);letter-spacing:-.02em;font-weight:700}
-.sub{color:var(--muted);margin-top:4px}
-.controls{display:flex;gap:12px;align-items:center;flex-wrap:wrap}
-.tabs{display:flex;gap:4px;padding:4px;background:var(--surface);border:1px solid var(--line);border-radius:12px}
-.tabs button{all:unset;cursor:pointer;padding:8px 16px;border-radius:8px;color:var(--muted);font-weight:600}
-.tabs button:hover{color:var(--text)}
-.tabs button[aria-selected=true]{background:var(--accent);color:#fff}
-.tabs button[data-tab=year][aria-selected=true]{background:var(--new);color:#fff}
-.tabs button:focus-visible,select:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-select{font:inherit;color:var(--text);background:var(--surface);border:1px solid var(--line);
-  border-radius:10px;padding:8px 10px}
-.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px;margin:8px 0 28px}
-.stat{background:var(--surface);border:1px solid var(--line);border-radius:12px;padding:14px 16px}
-.stat b{display:block;font-size:26px;letter-spacing:-.02em}
-.stat span{color:var(--muted);font-size:13px}
-.grid{display:grid;gap:20px;grid-template-columns:repeat(auto-fit,minmax(min(100%,420px),1fr))}
-.grid.wide{grid-template-columns:1fr}
-section{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:18px 18px 8px}
-section.span{grid-column:1/-1}
-h2{margin:0 0 12px;font-size:17px}
-h2 small{color:var(--muted);font-weight:500;margin-left:6px}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:16px/1.35 "Helvetica Neue","Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}
+.wrap{max-width:1240px;margin:0 auto;padding:0 clamp(14px,3vw,40px) 72px}
+header{display:flex;flex-wrap:wrap;gap:14px 28px;align-items:center;justify-content:space-between;padding:32px 0 24px}
+h1{margin:0;font-size:clamp(30px,5vw,56px);line-height:1;font-weight:900;letter-spacing:-.04em}
+.sub{margin:6px 0 0;color:var(--muted)}
+nav{display:flex;gap:8px}
+nav a{padding:10px 20px;border-radius:999px;color:var(--ink);text-decoration:none;font-weight:800;border:2px solid #3a2c63}
+nav a[aria-current=page]{background:var(--lime);border-color:var(--lime);color:#14240a}
+nav a:focus-visible,.toggle:focus-visible{outline:3px solid #fff;outline-offset:3px}
+.grid{display:grid;gap:clamp(14px,2vw,24px);grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr));align-items:start}
+.card{border-radius:28px;padding:clamp(20px,3vw,34px)}
+.card.wide{grid-column:1/-1}
+.violet{background:var(--violet);--num:var(--lime);--fg:#fff;--soft:#d8cdfb;--bbg:var(--lime);--bfg:#1a0b4a}
+.orange{background:var(--orange);--num:#2a0d3d;--fg:#26090a;--soft:#4a1710;--bbg:#26090a;--bfg:#ffd2c4}
+.lime{background:var(--lime);--num:var(--violet);--fg:#14240a;--soft:#3b5a16;--bbg:#14240a;--bfg:var(--lime)}
+.pink{background:var(--pink);--num:#fff;--fg:#2b0a3d;--soft:#6a2b73;--bbg:#2b0a3d;--bfg:var(--pink)}
+.dark{background:#1b1033;--num:var(--lime);--fg:#fff;--soft:var(--muted);--bbg:var(--lime);--bfg:#14240a}
+.card{color:var(--fg)}
+h2{margin:0;font-size:clamp(28px,4vw,44px);line-height:1;font-weight:900;letter-spacing:-.03em}
+.tag{margin:6px 0 18px;color:var(--soft);font-weight:600}
 ol{list-style:none;margin:0;padding:0}
-li.row{position:relative;display:grid;grid-template-columns:28px 1fr auto;gap:10px;align-items:center;
-  padding:9px 8px;border-radius:8px;overflow:hidden}
-li.row::before{content:"";position:absolute;inset:0 auto 0 0;width:var(--w);background:var(--bar);opacity:.14}
-li.row>*{position:relative}
-.rank{color:var(--muted);text-align:right}
+.row{display:grid;grid-template-columns:minmax(44px,76px) 1fr auto;gap:8px 14px;align-items:center;padding:10px 0;
+  border-top:2px solid color-mix(in srgb,var(--fg) 14%,transparent)}
+.row:first-child{border-top:0;padding-bottom:16px}
+.rank{font-size:clamp(34px,5vw,52px);font-weight:900;letter-spacing:-.05em;color:var(--num);line-height:1}
+.row:first-child .rank{font-size:clamp(64px,9vw,104px)}
 .name{min-width:0}
-.name div{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
-.name .by{color:var(--muted);font-size:13px}
-.val{text-align:right;font-weight:650}
-.val small{display:block;color:var(--muted);font-weight:400;font-size:12px}
-.year li.row{--bar:var(--new)} .all li.row{--bar:var(--accent)}
-.empty{color:var(--muted);padding:12px 8px 18px}
-.chart{display:flex;align-items:flex-end;gap:clamp(6px,2vw,22px);height:260px;padding:20px 8px 0}
-.col{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;min-width:0}
-.col .bar{width:100%;max-width:64px;background:var(--accent);border-radius:8px 8px 0 0;min-height:2px}
-.col .n{font-weight:650;margin-bottom:6px}
-.col .lbl{margin:8px 0 12px;color:var(--muted)}
-.split{display:flex;height:14px;border-radius:7px;overflow:hidden;background:var(--line);margin:6px 0 14px}
-.split i{display:block;background:var(--accent)}
-.legend{display:flex;justify-content:space-between;gap:12px;color:var(--muted);padding-bottom:14px}
-.legend b{color:var(--text);font-size:20px;display:block}
-[hidden]{display:none!important}
-@media (prefers-reduced-motion:no-preference){.col .bar{transition:height .35s ease}}
+.name b{display:block;font-size:clamp(17px,2vw,21px);font-weight:800;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.name span,.val span{display:block;color:var(--soft);font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row:first-child .name b{font-size:clamp(24px,3.4vw,38px);letter-spacing:-.02em;white-space:normal}
+.val{text-align:right}
+.val b{display:block;font-size:clamp(18px,2.2vw,24px);font-weight:900}
+.row:first-child .val b{font-size:clamp(26px,3.6vw,40px)}
+.collapsed .more{display:none}
+.toggle{all:unset;cursor:pointer;margin-top:14px;padding:12px 22px;border-radius:999px;font-weight:800;
+  background:var(--bbg);color:var(--bfg)}
+.toggle:hover{filter:brightness(1.15)}
+.empty{color:var(--soft)}
+.huge{margin:0;font-size:clamp(56px,9vw,112px);font-weight:900;letter-spacing:-.05em;line-height:1;color:var(--num)}
+.split{height:14px;border-radius:7px;background:#3a2c63;overflow:hidden;margin:18px 0 10px}
+.split i{display:block;height:100%;background:var(--lime)}
+.chart{display:flex;gap:clamp(6px,1.6vw,22px);height:360px;padding-top:34px}
+.col{flex:1;display:flex;flex-direction:column;align-items:center;min-width:0}
+.area{flex:1;width:100%;display:flex;align-items:flex-end;justify-content:center}
+.bar{position:relative;width:100%;max-width:84px;min-height:4px;background:var(--lime);border-radius:12px 12px 0 0}
+.n{position:absolute;bottom:100%;left:50%;transform:translateX(-50%);padding-bottom:6px;font-weight:900;font-size:clamp(14px,1.8vw,20px)}
+.lbl{margin-top:8px;color:var(--muted);font-weight:800;font-size:clamp(14px,1.8vw,20px)}
+.page[hidden]{display:none}
+@media (max-width:520px){.row{grid-template-columns:40px 1fr auto}.chart{height:280px}}
 </style>
 </head>
 <body>
+<div class="wrap">
 <header>
-  <div>
-    <h1>Music dashboard</h1>
-    <div class="sub" id="sub"></div>
-  </div>
-  <div class="controls">
-    <label class="sub" for="year">Added in</label>
-    <select id="year"></select>
-    <div class="tabs" role="tablist">
-      <button role="tab" data-tab="all">All time</button>
-      <button role="tab" data-tab="year">Added this year</button>
-      <button role="tab" data-tab="ratings">Ratings</button>
-    </div>
-  </div>
+  <div><h1>My music, wrapped</h1><p class="sub">__SUB__</p></div>
+  <nav aria-label="Pages"><a href="#top" data-page="top">Top lists</a><a href="#ratings" data-page="ratings">Ratings</a></nav>
 </header>
-
 <main>
-  <div class="stats" id="stats"></div>
-
-  <div id="tab-all" class="grid all">
-    <section class="span"><h2>Top 20 songs<small>by plays</small></h2><ol id="all-songs"></ol></section>
-    <section><h2>Top 10 albums<small>by plays</small></h2><ol id="all-albums"></ol></section>
-    <section><h2>Top 10 artists<small>by time listened</small></h2><ol id="all-artists"></ol></section>
-  </div>
-
-  <div id="tab-year" class="grid year" hidden>
-    <section class="span"><h2>Top 5 songs<small>added in <span class="y"></span>, by plays</small></h2><ol id="y-songs"></ol></section>
-    <section><h2>Top 5 albums<small>added in <span class="y"></span>, by plays</small></h2><ol id="y-albums"></ol></section>
-    <section><h2>Top 5 artists<small>added in <span class="y"></span>, by time listened</small></h2><ol id="y-artists"></ol></section>
-  </div>
-
-  <div id="tab-ratings" class="grid wide" hidden>
-    <section>
-      <h2>Rating distribution<small>ratings 2 to 10</small></h2>
-      <div class="chart" id="chart" role="img" aria-label="Bar chart of songs per rating"></div>
-    </section>
-    <section>
-      <h2>Rated vs. unrated</h2>
-      <div class="split" id="split"></div>
-      <div class="legend" id="legend"></div>
-    </section>
-  </div>
+  <div id="page-top" class="page grid">__TOP__</div>
+  <div id="page-ratings" class="page grid" hidden>__RATINGS__</div>
 </main>
-
-<script id="data" type="application/json">__DATA__</script>
+</div>
 <script>
-const T = JSON.parse(document.getElementById('data').textContent);
-const DEFAULT_YEAR = __YEAR__;
-const $ = id => document.getElementById(id);
-const fmt = n => n.toLocaleString();
-const dur = ms => {
-  const m = Math.round(ms / 60000), h = Math.floor(m / 60);
-  return h ? `${fmt(h)} h ${String(m % 60).padStart(2, '0')} min` : `${m} min`;
-};
-const clean = s => String(s).replace(/\s*\((ipod|rip)\)\s*$/i, '');
-const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
-
-function group(tracks, keyFn, labelFn) {
-  const m = new Map();
-  for (const t of tracks) {
-    const k = keyFn(t);
-    let g = m.get(k);
-    if (!g) m.set(k, g = {...labelFn(t), plays: 0, ms: 0, songs: 0});
-    g.plays += t.p; g.ms += t.pt; g.songs++;
-  }
-  return [...m.values()];
+function route(){
+  const p = location.hash === '#ratings' ? 'ratings' : 'top';
+  for (const id of ['top', 'ratings']) document.getElementById('page-' + id).hidden = id !== p;
+  document.querySelectorAll('nav a').forEach(a => a.dataset.page === p ? a.setAttribute('aria-current', 'page') : a.removeAttribute('aria-current'));
 }
-const albums  = ts => group(ts, t => t.aa + '\u0000' + clean(t.al), t => ({name: clean(t.al) || '(no album)', by: t.aa}));
-const artists = ts => group(ts, t => t.a, t => ({name: t.a || '(unknown)', by: ''}));
-const topSongs = (ts, n) => ts.filter(t => t.p > 0)
-  .sort((a, b) => b.p - a.p || b.r - a.r || b.pt - a.pt).slice(0, n)
-  .map(t => ({name: t.t, by: t.a + (t.al ? ' · ' + clean(t.al) : ''), value: t.p, label: fmt(t.p) + (t.p === 1 ? ' play' : ' plays'),
-              extra: t.r ? 'rating ' + t.r : ''}));
-const topAlbums = (ts, n) => albums(ts).filter(g => g.plays > 0).sort((a, b) => b.plays - a.plays || b.ms - a.ms).slice(0, n)
-  .map(g => ({name: g.name, by: g.by, value: g.plays, label: fmt(g.plays) + ' plays', extra: dur(g.ms)}));
-const topArtists = (ts, n) => artists(ts).filter(g => g.ms > 0).sort((a, b) => b.ms - a.ms).slice(0, n)
-  .map(g => ({name: g.name, by: fmt(g.songs) + ' songs', value: g.ms, label: dur(g.ms), extra: fmt(g.plays) + ' plays'}));
-
-function list(id, items) {
-  const el = $(id);
-  if (!items.length) { el.innerHTML = '<li class="empty">Nothing played yet.</li>'; return; }
-  const max = items[0].value;
-  el.innerHTML = items.map((x, i) => `
-    <li class="row" style="--w:${(x.value / max * 100).toFixed(1)}%">
-      <span class="rank">${i + 1}</span>
-      <span class="name"><div title="${esc(x.name)}">${esc(x.name)}</div>${x.by ? `<div class="by">${esc(x.by)}</div>` : ''}</span>
-      <span class="val">${x.label}${x.extra ? `<small>${esc(x.extra)}</small>` : ''}</span>
-    </li>`).join('');
-}
-
-function render() {
-  const year = +$('year').value;
-  const added = T.filter(t => t.y === year);
-  const all = T.reduce((s, t) => s + t.pt, 0);
-  const addedMs = added.reduce((s, t) => s + t.pt, 0);
-  const rated = T.filter(t => t.r > 0).length, unrated = T.length - rated;
-
-  $('sub').textContent = `${fmt(T.length)} songs · ${dur(all)} listened in total`;
-  document.querySelectorAll('.y').forEach(e => e.textContent = year);
-
-  $('stats').innerHTML = [
-    [dur(addedMs), `time listened to songs added in ${year}`],
-    [fmt(added.length), `songs added in ${year}`],
-    [fmt(rated), 'rated songs'],
-    [fmt(unrated), 'unrated songs'],
-  ].map(([b, s]) => `<div class="stat"><b>${b}</b><span>${s}</span></div>`).join('');
-
-  list('all-songs', topSongs(T, 20));
-  list('all-albums', topAlbums(T, 10));
-  list('all-artists', topArtists(T, 10));
-  list('y-songs', topSongs(added, 5));
-  list('y-albums', topAlbums(added, 5));
-  list('y-artists', topArtists(added, 5));
-
-  const counts = Array.from({length: 9}, (_, i) => T.filter(t => t.r === i + 2).length);
-  const max = Math.max(1, ...counts);
-  $('chart').innerHTML = counts.map((c, i) =>
-    `<div class="col"><div class="n">${fmt(c)}</div><div class="bar" style="height:${(c / max * 190).toFixed(0)}px"></div><div class="lbl">${i + 2}</div></div>`).join('');
-
-  $('split').innerHTML = `<i style="width:${(rated / T.length * 100).toFixed(2)}%"></i>`;
-  $('legend').innerHTML =
-    `<div><b>${fmt(rated)}</b>rated (${(rated / T.length * 100).toFixed(1)}%)</div>` +
-    `<div style="text-align:right"><b>${fmt(unrated)}</b>unrated (${(unrated / T.length * 100).toFixed(1)}%)</div>`;
-}
-
-function showTab(name) {
-  for (const t of ['all', 'year', 'ratings']) $('tab-' + t).hidden = t !== name;
-  document.querySelectorAll('.tabs button').forEach(b => b.setAttribute('aria-selected', b.dataset.tab === name));
-  history.replaceState(null, '', '#' + name);
-}
-
-const years = [...new Set(T.map(t => t.y).filter(Boolean))].sort((a, b) => b - a);
-$('year').innerHTML = years.map(y => `<option value="${y}">${y}</option>`).join('');
-$('year').value = years.includes(DEFAULT_YEAR) ? DEFAULT_YEAR : years[0];
-$('year').onchange = render;
-document.querySelectorAll('.tabs button').forEach(b => b.onclick = () => showTab(b.dataset.tab));
-const fromHash = () => { const h = location.hash.slice(1); return ['all', 'year', 'ratings'].includes(h) ? h : 'all'; };
-window.addEventListener('hashchange', () => showTab(fromHash()));
-render();
-showTab(fromHash());
+document.querySelectorAll('.toggle').forEach(b => b.addEventListener('click', () => {
+  const list = document.getElementById(b.getAttribute('aria-controls'));
+  const open = list.classList.toggle('collapsed') === false;
+  b.setAttribute('aria-expanded', open);
+  b.textContent = open ? b.dataset.less : b.dataset.more;
+}));
+window.addEventListener('hashchange', route);
+route();
 </script>
 </body>
 </html>
@@ -282,21 +247,16 @@ def main():
     ap = argparse.ArgumentParser(description="Build an HTML music dashboard from a Rockbox database changelog.")
     ap.add_argument("changelog", help="path to database_changelog.txt")
     ap.add_argument("-o", "--output", default="music_dashboard.html", help="output HTML file")
-    ap.add_argument("--year", type=int, default=dt.date.today().year, help='year used for "added this year"')
     ap.add_argument("--no-open", action="store_true", help="do not open the browser")
     args = ap.parse_args()
-
     if not Path(args.changelog).is_file():
         sys.exit(f"File not found: {args.changelog}")
-    tracks = parse(args.changelog)
-    if not tracks:
+    result = analyse(args.changelog)
+    if not result["total"]:
         sys.exit("No songs found. Is this a Rockbox database changelog?")
-
-    data = json.dumps(tracks, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
-    html = HTML.replace("__DATA__", data).replace("__YEAR__", str(args.year))
     out = Path(args.output)
-    out.write_text(html, encoding="utf-8")
-    print(f"{len(tracks)} songs -> {out.resolve()}")
+    out.write_text(build(result), encoding="utf-8")
+    print(f"{result['total']} songs -> {out.resolve()}")
     if not args.no_open:
         webbrowser.open(out.resolve().as_uri())
 
